@@ -8,8 +8,8 @@ import tempfile
 from glob import glob, escape as glob_escape
 
 import boto3
+import botocore.exceptions
 import flywheel
-from sqlalchemy.exc import IntegrityError
 
 from image_deid_etl.custom_etl import delete_acquisitions_by_modality, delete_sessions
 from image_deid_etl.custom_flywheel import inject_sidecar_metadata
@@ -17,9 +17,17 @@ from image_deid_etl.database import (
     create_schema,
     import_uuids_from_set,
     get_all_processed_uuids,
+    check_database,
 )
-from image_deid_etl.config import require, require_env
-from image_deid_etl.exceptions import DataError, FlywheelError, ImageDeidError, ImproperlyConfigured, redact
+from image_deid_etl.config import get_env, require, require_env
+from image_deid_etl.exceptions import (
+    DatabaseError,
+    DataError,
+    FlywheelError,
+    ImageDeidError,
+    ImproperlyConfigured,
+    redact,
+)
 from image_deid_etl.tools import run_tool
 from image_deid_etl.ids import validate_study_ids
 from image_deid_etl.main_pipeline import validate_info, run_deid
@@ -169,50 +177,95 @@ def _site_name(value):
     return value
 
 
+DEFAULT_SKIP_MODALITIES = ["DX", "US"]
+# Ambra, the Flywheel connector and `fw ingest` have shown connection errors under heavy concurrency; the team
+# pushes "tens at a time". This only warns.
+BATCH_WARN_THRESHOLD = 20
+_AWS_AUTH_ERROR_CODES = {
+    "ExpiredToken", "ExpiredTokenException", "UnrecognizedClientException", "InvalidClientTokenId", "AccessDeniedException",
+}
+
+
+def _batch_command(args, uuid):
+    """The command each AWS Batch job runs; mirrors the local invocation so --program/--site/--skip-modalities carry over."""
+    command = ["image-deid-etl"]
+    if args.program != "cbtn":
+        command += ["--program", args.program]
+    if args.site != "chop":
+        command += ["--site", args.site]
+    command.append("run")
+    if args.send_to_hipaa_flywheel:
+        command.append("--send-to-hipaa-flywheel")
+    if args.dicom_source_ambra:
+        command.append("--dicom-source-ambra")
+    command.append(uuid)
+    # Last, because --skip-modalities takes any number of values and would swallow a UUID placed after it.
+    if args.skip_modalities != DEFAULT_SKIP_MODALITIES:
+        command += ["--skip-modalities", *args.skip_modalities]
+    return command
+
+
+def _submit_batch(args) -> int:
+    env = require_env("AWS_JOB_QUEUE", "AWS_JOB_DEFINITION")
+    profile = get_env("AWS_PROFILE") or "chopd3bprd"  # the profile this used to hard-code
+    try:
+        batch = boto3.Session(profile_name=profile).client("batch")
+    except botocore.exceptions.ProfileNotFound as error:
+        raise ImproperlyConfigured(
+            f"AWS profile '{profile}' was not found.",
+            "Set AWS_PROFILE in .env to a profile from ~/.aws/config (create one with `aws configure sso`).",
+        ) from error
+    except botocore.exceptions.BotoCoreError as error:
+        raise ImproperlyConfigured(
+            f"Could not create an AWS Batch client for profile '{profile}': {error}",
+            "Check the profile has a region (us-east-1) and valid settings in ~/.aws/config.",
+        ) from error
+
+    if len(args.uuid) > BATCH_WARN_THRESHOLD:
+        logger.warning(
+            "Submitting %d jobs at once. Ambra and Flywheel have shown connection errors under heavy concurrency; "
+            "consider submitting in groups of tens.",
+            len(args.uuid),
+        )
+
+    not_submitted, auth_failure = [], False
+    for position, uuid in enumerate(args.uuid):
+        try:
+            response = batch.submit_job(
+                jobName=f"ProcessStudy_{uuid}",
+                jobQueue=env["AWS_JOB_QUEUE"],
+                jobDefinition=env["AWS_JOB_DEFINITION"],
+                containerOverrides={"command": _batch_command(args, uuid)},
+            )
+        except (botocore.exceptions.ClientError, botocore.exceptions.BotoCoreError) as error:
+            code = error.response["Error"]["Code"] if isinstance(error, botocore.exceptions.ClientError) else type(error).__name__
+            logger.error("Could not submit a job for study %s: %s", uuid, code)
+            auth_failure = code in _AWS_AUTH_ERROR_CODES or isinstance(error, botocore.exceptions.NoCredentialsError)
+            if auth_failure:  # every remaining submission would fail the same way
+                not_submitted += args.uuid[position:]
+                break
+            not_submitted.append(uuid)
+            continue
+
+        url = f"https://console.aws.amazon.com/batch/home?region={batch.meta.region_name}#jobs/detail/{response['jobId']}"
+        logger.info("Job started for study %s! View here:\n%s", uuid, url)
+
+    if not_submitted:
+        logger.error("Not submitted: %s", " ".join(not_submitted))
+        hint = (
+            f"Your AWS SSO session has probably expired: run `aws sso login --profile {profile}`, then re-run only the studies listed above."
+            if auth_failure
+            else "Check AWS_JOB_QUEUE and AWS_JOB_DEFINITION name existing Batch resources in this account and region, "
+            "then re-run only the studies listed above."
+        )
+        raise ImageDeidError(f"{len(not_submitted)} of {len(args.uuid)} AWS Batch job(s) were not submitted.", hint)
+    return 0
+
+
 def run(args) -> int:
     args.uuid = validate_study_ids(args.uuid, ambra=args.dicom_source_ambra)
     if args.batch:
-        session = boto3.Session(profile_name='chopd3bprd')
-        batch = session.client("batch")
-
-        aws_job_queue = os.getenv("AWS_JOB_QUEUE")
-        if aws_job_queue is None:
-            raise ImproperlyConfigured("You must supply a value for AWS_JOB_QUEUE.")
-
-        aws_job_definition = os.getenv("AWS_JOB_DEFINITION")
-        if aws_job_definition is None:
-            raise ImproperlyConfigured(
-                "You must supply a value for AWS_JOB_DEFINITION."
-            )
-
-        for uuid in args.uuid:
-            # build flags into command
-            flags = []
-            if args.send_to_hipaa_flywheel:
-                flags.append("--send-to-hipaa-flywheel")
-            if args.dicom_source_ambra:
-                flags.append("--dicom-source-ambra")
-
-            this_command = ["image-deid-etl", "run"]
-            for flag in flags:
-                print(f'Adding flag {flag} to AWS Batch command.')
-                this_command += [flag]
-            this_command += [uuid]
-            
-            response = batch.submit_job(
-                jobName=f"ProcessStudy_{uuid}",
-                jobQueue=aws_job_queue,
-                jobDefinition=aws_job_definition,
-                containerOverrides={"command": this_command},
-            )
-
-            region = batch.meta.region_name
-            job_id = response["jobId"]
-            url = f"https://console.aws.amazon.com/batch/home?region={region}#jobs/detail/{job_id}"
-
-            logger.info(f"Job started! View here:\n{url}")
-
-        return 0
+        return _submit_batch(args)
 
     if not DEBUG:
         # In production, include the UUID(s) currently being processed in the
@@ -226,7 +279,12 @@ def run(args) -> int:
 
     local_path = f"{args.program}/{args.site}/"
 
-    for uuid in args.uuid:
+    # Fail before any download if the result cannot be recorded (e.g. `initdb` was never run), not after the upload.
+    if not args.dicom_source_ambra:
+        check_database()
+
+    for position, uuid in enumerate(args.uuid, start=1):
+        logger.info("Study %d of %d: %s", position, len(args.uuid), uuid)
         if args.dicom_source_ambra:
             # download study from Ambra and unpack it
             download_and_extract_study(uuid, local_path + "DICOMs/")
@@ -251,18 +309,23 @@ def run(args) -> int:
 
     # if there are no DICOMs to process, then exit
     if len(glob(local_path + "DICOMs/*/*/*")) == 0: # checks if there are any acquisition dir's
-        logger.info(f"'No DICOMs found. Exiting.") # if there are no valid DICOMs to proces, then exit (still add the uuid to the RDS)
+        logger.info("No DICOMs found. Exiting.") # if there are no valid DICOMs to proces, then exit (still add the uuid to the RDS)
     else:
         if args.send_to_hipaa_flywheel:
             logger.info("Uploading identified DICOMs to HIPAA-compliant Flywheel instance.")
             retcode = upload2fw(args, nifti_flag=0)
             if retcode != 0:
-                patient_id = glob(f"{local_path}/DICOMs/*/")[0].split('/')[-2]
-                accession_number = glob(f"{local_path}/DICOMs/*/*/")[0].split('/')[-2].split(' ')[0]
-                print(f'     Orthanc PatientID: {patient_id}')
-                print(f'     Orthanc AccessionNumber: {accession_number}')
-                raise RuntimeError(
-                    f"Error uploading DICOMs to HIPAA Flywheel (exit code {retcode})."
+                patient_dirs = glob(f"{local_path}DICOMs/*/")
+                session_dirs = glob(f"{local_path}DICOMs/*/*/")
+                if patient_dirs:
+                    print(f'     Orthanc PatientID: {patient_dirs[0].split("/")[-2]}')
+                if session_dirs:
+                    print(f'     Orthanc AccessionNumber: {session_dirs[0].split("/")[-2].split(" ")[0]}')
+                raise FlywheelError(
+                    f"Uploading DICOMs to the HIPAA Flywheel failed (fw exit code {retcode}).",
+                    "Read the fw output above. Common causes: a wrong or expired FLYWHEEL_ON_PREM_API_KEY, the on-prem "
+                    "Flywheel being unreachable (VPN), or a DICOM Flywheel rejects. Re-running is safe: --skip-existing "
+                    "skips files that were already uploaded.",
                 )
 
         else:
@@ -271,15 +334,17 @@ def run(args) -> int:
             missing_ses_flag, missing_subj_id_flag = run_deid(local_path, args.program)
 
             if missing_ses_flag:
-                raise AttributeError(
-                    "Unable to generate session label."
-                    )
-                sys.exit(1)
-            if missing_subj_id_flag:
-                raise LookupError(
-                    "Unable to find subject ID."
+                raise DataError(
+                    "Unable to generate a session label for at least one study.",
+                    f"A DICOM header lacks the body part, imaging date or birth date. See {local_path}files/missing_sessions_<date>.csv "
+                    "for the accession numbers; fix the data or process those studies another way.",
                 )
-                sys.exit(1)
+            if missing_subj_id_flag:
+                raise DataError(
+                    "Unable to find a subject ID for at least one study.",
+                    f"No C-ID matches the MRN or name in SUBJECT_ID_MAPPING_PATH. See {local_path}files/missing_subject_ids_<date>.csv; "
+                    "add the MRN to the mapping file and re-run.",
+                )
             else:
                 logger.info('Updating target Flywheel project with version info...')
                 change_fw_proj_version(args, 'v2')
@@ -301,15 +366,15 @@ def run(args) -> int:
                     logger.info("There are files to check in: " + local_path + "NIfTIs_short_json/")
 
     if not args.dicom_source_ambra:
+        logger.info("Updating list of UUIDs...")
         try:
-            logger.info("Updating list of UUIDs...")
             import_uuids_from_set(args.uuid)
-        except IntegrityError as error:
-            logger.error(
-                "Unable to mark %d UUID(s) as processed. The UUID(s) already exist in the database: %r",
-                len(args.uuid),
-                error,
-            )
+        except DatabaseError as error:
+            raise DatabaseError(
+                f"Processing finished, but recording the study as processed failed: {error.message}",
+                f"`check` will list these studies as new again. Once the database is reachable, save the UUIDs ({' '.join(args.uuid)}) "
+                "as a JSON list and run `image-deid-etl importuuids <file>`. Re-running is also safe: uploads skip existing files.",
+            ) from error
 
     return 0
 
@@ -330,18 +395,26 @@ def change_fw_proj_version(args, ver_label) -> int:
     from image_deid_etl.custom_flywheel import confirm_proj_exists
     source_path = f"{args.program}/{args.site}/NIfTIs/"
 
-    if not os.path.exists(source_path):
-        raise FileNotFoundError(
-            f"ERROR AT change_fw_proj_version: {source_path} directory does not exist. Is sub_mapping empty?"
+    if not os.path.isdir(source_path):
+        raise DataError(
+            f"{source_path} does not exist, so there are no projects to version.",
+            "The de-identification step produced no NIfTIs, usually because the subject mapping was empty.",
         )
 
     # change local directory names appropriately
     logger.info('Appending version number to target Flywheel project label')
-    fw_proj_dirs = glob(source_path+'*')
+    fw_proj_dirs = glob(glob_escape(source_path)+'*')
     for proj_path in fw_proj_dirs:
         fw_proj_label = proj_path.split('/')[-1]
+        if fw_proj_label.endswith('_'+ver_label):
+            continue  # renamed by an earlier run that stopped before uploading; renaming again would give *_v2_v2
         new_label = fw_proj_label+'_'+ver_label
         new_path = os.path.join(source_path, new_label)
+        if os.path.exists(new_path):
+            raise DataError(
+                f"Cannot rename the project folder '{fw_proj_label}' to '{new_label}': that folder already exists.",
+                f"An earlier run left {new_path} behind. Upload or delete it (or the whole {source_path} folder) and re-run.",
+            )
         os.rename(proj_path, new_path)
 
     # make sure the project exists on the Flywheel instance (if not, create a new project)
@@ -558,7 +631,7 @@ def main() -> int:
     parser_run.add_argument(
         "--skip-modalities",
         nargs="*",
-        default=["DX", "US"],
+        default=DEFAULT_SKIP_MODALITIES,
         help="space-delimited list of modalities to skip",
     )
     parser_run.add_argument(
