@@ -3,13 +3,13 @@ import logging
 import os
 import sys
 import zipfile
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 import urllib3
 
 from image_deid_etl.config import get_env, require_env
-from image_deid_etl.exceptions import ImproperlyConfigured
+from image_deid_etl.exceptions import DataError, ImageDeidError, ImproperlyConfigured, OrthancError, redact
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -43,71 +43,130 @@ def get_orthanc_url():
     # Percent-encode so a password containing @ / : # cannot corrupt the URL.
     return f"http://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
 
+
+CONNECT_TIMEOUT = 10
+METADATA_READ_TIMEOUT = 60
+# shortcut: Orthanc may spend minutes preparing a large study zip before the first byte; fixed 15 min cap, raise it for very large studies.
+ARCHIVE_READ_TIMEOUT = 900
+
+
+def _request(method, orthanc_url, path, read_timeout=None, **kwargs):
+    """Call Orthanc and return the response, or raise OrthancError with a next step (credentials are never echoed)."""
+    parts = urlsplit(orthanc_url)
+    where = f"{parts.hostname}:{parts.port}"
+    timeout = (CONNECT_TIMEOUT, read_timeout or METADATA_READ_TIMEOUT)
+    try:
+        response = requests.request(method, orthanc_url + path, verify=False, timeout=timeout, **kwargs)
+    except requests.exceptions.Timeout as error:
+        raise OrthancError(
+            f"Orthanc at {where} timed out on {method} {path}.",
+            "Orthanc may be overloaded or unreachable. Retry shortly and check your network/VPN.",
+        ) from error
+    except requests.exceptions.ConnectionError as error:
+        raise OrthancError(
+            f"Cannot connect to Orthanc at {where}.",
+            "Check ORTHANC_HOST/ORTHANC_PORT, that Orthanc is running, and that you are on the CHOP network/VPN.",
+        ) from error
+    except requests.exceptions.RequestException as error:
+        raise OrthancError(f"{method} {path} to Orthanc at {where} failed: {redact(error)}") from None
+
+    status = response.status_code
+    if status in (401, 403):
+        raise OrthancError(
+            f"Orthanc at {where} rejected the credentials (HTTP {status}).",
+            "Check ORTHANC_CREDENTIALS (username:password); ask the Orthanc administrator if it was changed recently.",
+        )
+    if status == 404:
+        raise OrthancError(
+            f"Orthanc at {where} has nothing at {path} (HTTP 404).",
+            "Check the study UUID is an Orthanc study ID from this Orthanc, not an accession number or MRN. "
+            "Look it up with POST /tools/find on AccessionNumber.",
+        )
+    if not response.ok:
+        raise OrthancError(
+            f"Orthanc at {where} returned HTTP {status} for {method} {path}.",
+            "Retry; if it persists, check the Orthanc server logs.",
+        )
+    return response
+
+
+def _json(response, path):
+    try:
+        return response.json()
+    except ValueError:
+        raise OrthancError(
+            f"Orthanc returned something other than JSON for {path}.",
+            "ORTHANC_HOST/ORTHANC_PORT may point at a proxy or login page instead of the Orthanc REST API.",
+        ) from None
+
+
+def _get_json(orthanc_url, path):
+    return _json(_request("GET", orthanc_url, path), path)
+
+
+def _find(orthanc_url, level, query):
+    response = _request("POST", orthanc_url, "/tools/find", data=json.dumps({"Level": level, "Query": query}))
+    return _json(response, "/tools/find")
+
+
 def all_study_uuids(orthanc_url):
 # get a list of all study uuids for a given instance
-    return requests.get(orthanc_url+'/studies/', verify=False).json()
+    uuids = _get_json(orthanc_url, '/studies/')
+    if not isinstance(uuids, list):
+        raise OrthancError("Orthanc's /studies/ did not return a list.", "Check ORTHANC_HOST/ORTHANC_PORT point at the Orthanc REST API.")
+    return uuids
 
 def all_patient_uuids(orthanc_url):
-    return requests.get(orthanc_url+'/patients/', verify=False).json()
+    return _get_json(orthanc_url, '/patients/')
 
 def get_uuids_from_accession(orthanc_url,accession):
 # requires orthanc_url
-    data = {'Level':'Study',
-            'Query':{'AccessionNumber':str(accession)} }
-    data_json = json.dumps(data)
-    resp = requests.post(orthanc_url+'/tools/find', data=data_json, verify=False)
-    return resp.json()
+    return _find(orthanc_url, 'Study', {'AccessionNumber': str(accession)})
 
 def get_uuids_from_mrn(orthanc_url,mrn):
 # requires orthanc_url
-    data = {'Level':'Study',
-            'Query':{'PatientID':str(mrn)} }
-    data_json = json.dumps(data)
-    resp = requests.post(orthanc_url+'/tools/find', data=data_json, verify=False)
-    return resp.json()
+    return _find(orthanc_url, 'Study', {'PatientID': str(mrn)})
 
 def get_patient_uuid_from_mrn(orthanc_url, mrn):
-    data = {'Level':'Patient',
-            'Query':{'PatientID':str(mrn)} }
-    data_json = json.dumps(data)
-    resp = requests.post(orthanc_url+'/tools/find', data=data_json, verify=False)
-    return resp.json()
+    return _find(orthanc_url, 'Patient', {'PatientID': str(mrn)})
 
 def get_uuids(orthanc_url,accession_df,in_type):
+    if in_type not in ('all', 'accession', 'mrn'):
+        raise ValueError(f"in_type must be 'all', 'accession' or 'mrn', not {in_type!r}")
     out_list = []
     missing_list=[]
     df_col=[]
     if in_type=='all':
         uuids = all_study_uuids(orthanc_url)
-        out_list = list(set(uuids)-set(accession_df)) # find any new uuids
+        out_list = sorted(set(uuids)-set(accession_df)) # find any new uuids
         accession_df=[]
     else:
         for ind,row in accession_df.iterrows():
             if in_type=='accession':
                 unique_id = row['accession_num']
                 uuids = get_uuids_from_accession(orthanc_url,unique_id)
-            elif in_type=='mrn':
+            else:
                 unique_id = row['MRN']
                 uuids = get_uuids_from_mrn(orthanc_url,unique_id)
-        if uuids:
-            df_col.append(uuids)
-            out_list = out_list + uuids
-        else:
-            df_col.append([' '])
-            missing_list.append(unique_id)
+            if uuids:
+                df_col.append(uuids)
+                out_list = out_list + uuids
+            else:
+                df_col.append([' '])
+                missing_list.append(unique_id)
         accession_df['uuids']=df_col
 
     return out_list,missing_list,accession_df
 
 def get_study_metadata(orthanc_url,uuid):
 # requires orthanc_url
-    return requests.get(orthanc_url+'/studies/'+uuid+'/', verify=False).json()
+    return _get_json(orthanc_url, f"/studies/{quote(uuid, safe='')}/")
 
 def get_series_metadata(orthanc_url,uuid):
-    return requests.get(orthanc_url+'/studies/'+uuid+'/series', verify=False).json()
+    return _get_json(orthanc_url, f"/studies/{quote(uuid, safe='')}/series")
 
 def get_patient_metadata(orthanc_url,uuid):
-    return requests.get(orthanc_url+'/patients/'+uuid+'/', verify=False).json()
+    return _get_json(orthanc_url, f"/patients/{quote(uuid, safe='')}/")
 
 def all_instance_mrns(orthanc_url):
 # get a list of mrns for all studies on a given instance
@@ -171,32 +230,77 @@ def compare_s3_orthanc(orthanc_cred,orthanc_ip,orthanc_port,s3_path):
         return 0
 
 
+def _download_archive(orthanc_url, uuid, output_path):
+    """Stream the study zip to disk atomically: an interrupted download never leaves a half-written .zip behind."""
+    partial = output_path + ".part"
+    try:
+        path = f"/studies/{quote(uuid, safe='')}/archive"
+        with _request("GET", orthanc_url, path, read_timeout=ARCHIVE_READ_TIMEOUT, stream=True) as response:
+            with open(partial, "wb") as out:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    out.write(chunk)
+            # urllib3 1.x does not raise when the connection drops before Content-Length bytes arrive.
+            expected = response.headers.get("Content-Length")
+            if expected and response.raw.tell() != int(expected):
+                raise OrthancError(
+                    f"Download of study {uuid} was interrupted: got {response.raw.tell()} of {expected} bytes.",
+                    "Re-run the same command; the download starts over.",
+                )
+        os.replace(partial, output_path)
+    except requests.exceptions.RequestException as error:  # Also an OSError, so it must come first.
+        raise OrthancError(
+            f"Download of study {uuid} was interrupted: {redact(error)}",
+            "Re-run the same command; the download starts over.",
+        ) from None
+    except OSError as error:
+        raise ImageDeidError(
+            f"Could not write the archive for study {uuid} to {output_path}: {error.strerror or error}.",
+            "Free up disk space (study archives can be several GB) and check write permission on the data directory.",
+        ) from error
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+
+
 def download_unpack_copy(orthanc_url, uuid, data_dir, ses_mod_to_skip):
     """Download and unpack a specified study from Orthanc"""
-    if not os.path.exists(data_dir):
-        os.makedirs(data_dir)
+    os.makedirs(data_dir, exist_ok=True)
 
     info = get_series_metadata(orthanc_url,uuid)
-    if 'HttpError' in info:
-        raise AttributeError(
-            "Unable to retrieve study UUID from Orthanc. Invalid study UUID? Orthanc instance up and running?"
-            )
-        sys.exit(1)
-    modality = info[0]['MainDicomTags']['Modality']
-    if modality not in ses_mod_to_skip:
+    if not info:
+        raise DataError(
+            f"Study {uuid} exists on Orthanc but has no series.",
+            "The study may still be uploading to Orthanc or was emptied; try again later.",
+        )
+    modality = info[0].get('MainDicomTags', {}).get('Modality')
+    if modality is None:
+        logger.warning("Study %s: first series has no Modality tag; not skipping it.", uuid)
+    if modality not in (ses_mod_to_skip or ()):
         output_path = f"{data_dir}{uuid}.zip"
+
+        # A zip left by an interrupted older download has no central directory; fetch it again.
+        if os.path.exists(output_path) and not zipfile.is_zipfile(output_path):
+            logger.warning("Cached archive for study %s is incomplete or corrupt; downloading it again.", uuid)
+            os.remove(output_path)
 
         # Download the study archive from Orthanc.
         if not os.path.exists(output_path):
             logger.info("Downloading study %s...", uuid)
-            os.system(f"curl -s -k {orthanc_url}/studies/{uuid}/archive > {output_path}")
+            _download_archive(orthanc_url, uuid, output_path)
         else:
             logger.info("Already downloaded study %s. Skipping download.", uuid)
 
         # Unpack the study archive.
         logger.info("Extracting study %s...", uuid)
-        with zipfile.ZipFile(output_path, 'r') as zip_ref:
-            zip_ref.extractall(data_dir)
+        try:
+            with zipfile.ZipFile(output_path, 'r') as zip_ref:
+                zip_ref.extractall(data_dir)
+        except zipfile.BadZipFile:
+            os.remove(output_path)
+            raise DataError(
+                f"The archive Orthanc sent for study {uuid} is not a valid zip file.",
+                "It was deleted; re-run to download it again. If it fails repeatedly the study may be damaged in Orthanc.",
+            ) from None
     else:
         # E.g., Skip digital radiography or ultrasound images.
         logger.info("Not downloading study %s; skipping modality %s.", uuid, modality)
