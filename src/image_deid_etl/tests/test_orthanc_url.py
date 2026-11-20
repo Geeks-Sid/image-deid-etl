@@ -58,3 +58,28 @@ def test_blank_credentials_from_the_setup_template_are_reported_as_missing(ortha
     monkeypatch.setenv("ORTHANC_CREDENTIALS", "")
     with pytest.raises(ImproperlyConfigured, match="ORTHANC_CREDENTIALS"):
         get_orthanc_url()
+
+
+def test_https_scheme_is_supported_for_https_only_orthancs(orthanc_env, monkeypatch):
+    monkeypatch.setenv("ORTHANC_SCHEME", "HTTPS")
+    monkeypatch.setenv("ORTHANC_PORT", "443")
+    assert get_orthanc_url() == "https://alice:s3cret@orthanc.example.org:443"
+
+
+def test_unknown_scheme_is_rejected(orthanc_env, monkeypatch):
+    monkeypatch.setenv("ORTHANC_SCHEME", "ftp")
+    with pytest.raises(ImproperlyConfigured, match="http or https"):
+        get_orthanc_url()
+
+
+def test_pasting_an_https_url_as_host_points_at_orthanc_scheme(orthanc_env, monkeypatch):
+    monkeypatch.setenv("ORTHANC_HOST", "https://orthanc.example.org")
+    with pytest.raises(ImproperlyConfigured) as excinfo:
+        get_orthanc_url()
+    assert "ORTHANC_SCHEME=https" in excinfo.value.hint
+
+
+def test_plain_http_on_port_443_warns(orthanc_env, monkeypatch, caplog):
+    monkeypatch.setenv("ORTHANC_PORT", "443")
+    get_orthanc_url()
+    assert "ORTHANC_SCHEME=https" in caplog.text

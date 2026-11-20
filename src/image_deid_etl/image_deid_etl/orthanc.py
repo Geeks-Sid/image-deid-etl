@@ -30,7 +30,15 @@ def get_orthanc_url():
     if "/" in host:
         raise ImproperlyConfigured(
             "ORTHANC_HOST must be a bare hostname.",
-            "Remove the http(s):// prefix and any path, e.g. ORTHANC_HOST=orthanc.example.org.",
+            "Remove the http(s):// prefix and any path, e.g. ORTHANC_HOST=orthanc.example.org. "
+            "If Orthanc is served over HTTPS, also set ORTHANC_SCHEME=https.",
+        )
+
+    scheme = (get_env("ORTHANC_SCHEME") or "http").lower()
+    if scheme not in ("http", "https"):
+        raise ImproperlyConfigured(
+            f"ORTHANC_SCHEME must be http or https, not {scheme!r}.",
+            "Leave ORTHANC_SCHEME unset for plain HTTP.",
         )
 
     port = get_env("ORTHANC_PORT") or "80"
@@ -39,9 +47,11 @@ def get_orthanc_url():
             f"ORTHANC_PORT is not a valid port number: {port!r}.",
             "Use a number between 1 and 65535 (Orthanc's web port is usually 80 or 8042).",
         )
+    if scheme == "http" and port == "443":
+        logger.warning("ORTHANC_PORT=443 with plain http; if requests fail, set ORTHANC_SCHEME=https.")
 
     # Percent-encode so a password containing @ / : # cannot corrupt the URL.
-    return f"http://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
+    return f"{scheme}://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
 
 
 CONNECT_TIMEOUT = 10
