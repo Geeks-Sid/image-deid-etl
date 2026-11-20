@@ -28,6 +28,7 @@ services:
       - ORTHANC_CREDENTIALS
       - ORTHANC_HOST
       - ORTHANC_PORT
+      - ORTHANC_SCHEME
       - AMBRA_HOST_URL
       - AMBRA_USERNAME
       - AMBRA_PASSWORD
