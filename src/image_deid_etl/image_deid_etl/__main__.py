@@ -20,6 +20,7 @@ from image_deid_etl.database import (
 from image_deid_etl.config import require, require_env
 from image_deid_etl.exceptions import DataError, FlywheelError, ImageDeidError, ImproperlyConfigured, redact
 from image_deid_etl.tools import run_tool
+from image_deid_etl.ids import validate_study_ids
 from image_deid_etl.main_pipeline import validate_info, run_deid
 from image_deid_etl.orthanc import get_orthanc_url, get_uuids, download_unpack_copy
 from image_deid_etl.custom_ambra import download_and_extract_study
@@ -91,14 +92,23 @@ def import_uuids(args) -> int:
     This command is used for importing existing, processed UUIDs from a 1-D JSON
     file.
     """
-    try:
-        uuids_to_import = json.load(args.uuid_file)
-        import_uuids_from_set(uuids_to_import)
-        logger.info("Imported %d new UUIDs.", len(uuids_to_import))
-        return 0
-    except Exception as e:
-        logger.error("Error: %r\nAre you trying to import already processed UUIDs?", e)
-        return 1
+    with args.file as uuid_file:
+        try:
+            uuids_to_import = json.load(uuid_file)
+        except ValueError as error:
+            raise ImproperlyConfigured(
+                f"{uuid_file.name} is not valid JSON ({error}).",
+                'Expected a flat JSON list of study IDs, e.g. ["d1b90c78-d9b579f2-a4664679-7ede472b-978d73a2"].',
+            ) from None
+    if not isinstance(uuids_to_import, list) or not all(isinstance(uuid, str) for uuid in uuids_to_import):
+        raise ImproperlyConfigured(
+            f"{args.file.name} must contain a flat JSON list of strings.",
+            'Expected e.g. ["d1b90c78-d9b579f2-a4664679-7ede472b-978d73a2", "..."], not an object or nested list.',
+        )
+    uuids = validate_study_ids(uuids_to_import)
+    added = import_uuids_from_set(uuids)
+    logger.info("Imported %d new UUIDs (%d were already marked as processed).", added, len(uuids) - added)
+    return 0
 
 
 def check(args) -> int:
@@ -110,7 +120,9 @@ def check(args) -> int:
         new_uuids = new_uuids[: args.limit]
 
     if args.raw:
-        print(*new_uuids, sep="\n")
+        # Print nothing when there is nothing new: a blank line makes GNU xargs run `image-deid-etl run` with no UUID.
+        if new_uuids:
+            print("\n".join(new_uuids))
     else:
         if new_uuids:
             logger.info("%d new studies found on Orthanc.", len(new_uuids))
