@@ -8,6 +8,9 @@ Connects #XXX
 
 - [ ] Squashed any `fixup!` commits
 - [ ] Updated [README.md](https://github.com/d3b-center/image-deid-etl/blob/develop/README.md) to reflect any changes
+- [ ] Added or updated tests for the behaviour changed (`cd src/image_deid_etl && pytest`)
+- [ ] Added a [CHANGELOG.md](https://github.com/d3b-center/image-deid-etl/blob/develop/CHANGELOG.md) entry, and bumped `__version__` if the change is user-visible
+- [ ] Updated [SCENARIOS.md](https://github.com/d3b-center/image-deid-etl/blob/develop/SCENARIOS.md) if a handled or unhandled scenario changed
 
 ### Demo
 
