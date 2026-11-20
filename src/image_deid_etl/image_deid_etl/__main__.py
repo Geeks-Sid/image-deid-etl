@@ -5,8 +5,6 @@ import os
 import sys
 import tempfile
 from glob import glob
-import zipfile
-from pathlib import Path
 
 import boto3
 import flywheel
@@ -22,7 +20,7 @@ from image_deid_etl.database import (
 from image_deid_etl.exceptions import ImproperlyConfigured
 from image_deid_etl.main_pipeline import validate_info, run_deid
 from image_deid_etl.orthanc import get_orthanc_url, get_uuids, download_unpack_copy
-from image_deid_etl.custom_ambra import ambra_download_study, get_ambra_api
+from image_deid_etl.custom_ambra import download_and_extract_study
 
 ENVIRONMENT = os.getenv("IMAGE_DEID_ETL_ENV", "Development")
 VALID_ENVIRONMENTS = ("Production", "Staging", "Development")
@@ -217,15 +215,8 @@ def run(args) -> int:
 
     for uuid in args.uuid:
         if args.dicom_source_ambra:
-            # download study from Ambra
-            api = get_ambra_api()
-            study_info = api.Study.get(uuid=uuid).get()
-            ambra_download_study(study_info)
-
-            # unpack local zip
-            extract_dir = Path(f"{local_path}/DICOMs/{study_info.patientid}/{study_info.study_description}") # Path(f'./{study_info.accession_number}')
-            with zipfile.ZipFile(f'{study_info.accession_number}.zip', 'r') as zip_ref:
-                zip_ref.extractall(extract_dir)
+            # download study from Ambra and unpack it
+            download_and_extract_study(uuid, local_path + "DICOMs/")
         else:
             # download study from Orthanc
             download_unpack_copy(
