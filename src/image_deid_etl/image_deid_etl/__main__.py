@@ -2,6 +2,7 @@ import argparse
 import json
 import logging.config
 import os
+import re
 import sys
 import tempfile
 from glob import glob, escape as glob_escape
@@ -149,7 +150,27 @@ def validate(args) -> int:
     return 0
 
 
-def run(args) -> int:        
+def _positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number of at least 1")
+    return number
+
+
+def _site_name(value):
+    # The site becomes part of local directory paths, which later code splits on '/'.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value) or ".." in value:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a valid site name; use letters, digits, '-', '_' or '.' (it becomes a directory name)"
+        )
+    return value
+
+
+def run(args) -> int:
+    args.uuid = validate_study_ids(args.uuid, ambra=args.dicom_source_ambra)
     if args.batch:
         session = boto3.Session(profile_name='chopd3bprd')
         batch = session.client("batch")
@@ -458,15 +479,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--program",
-        nargs="?",
         default="cbtn",
         choices=["cbtn", "corsica"],
         help="program namespace",
     )
     parser.add_argument(
         "--site",
-        nargs="?",
         default="chop",
+        type=_site_name,
         help="site namespace",
     )
     def no_command(args):
@@ -492,7 +512,7 @@ def main() -> int:
     parser_check.add_argument(
         "-l",
         "--limit",
-        type=int,
+        type=_positive_int,
         help="only use the last NUM UUIDs, instead of all UUIDs",
     )
     parser_check.add_argument(
