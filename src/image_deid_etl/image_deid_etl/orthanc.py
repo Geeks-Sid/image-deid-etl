@@ -1,29 +1,47 @@
 import json
 import logging
 import os
+import sys
 import zipfile
+from urllib.parse import quote
 
 import requests
 import urllib3
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
+from image_deid_etl.config import get_env, require_env
 from image_deid_etl.exceptions import ImproperlyConfigured
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
 
-ORTHANC_CREDENTIALS = os.getenv("ORTHANC_CREDENTIALS")
-if ORTHANC_CREDENTIALS is None:
-    raise ImproperlyConfigured("You must supply ORTHANC_CREDENTIALS.")
-
-ORTHANC_HOST = os.getenv("ORTHANC_HOST")
-if ORTHANC_HOST is None:
-    raise ImproperlyConfigured("You must supply ORTHANC_HOST.")
-
-ORTHANC_PORT = os.getenv("ORTHANC_PORT", 80)
 
 def get_orthanc_url():
-    return f"http://{ORTHANC_CREDENTIALS}@{ORTHANC_HOST}:{ORTHANC_PORT}"
+    """Build the Orthanc base URL, embedding percent-encoded basic-auth credentials."""
+    env = require_env("ORTHANC_CREDENTIALS", "ORTHANC_HOST")
+    credentials, host = env["ORTHANC_CREDENTIALS"], env["ORTHANC_HOST"]
+
+    user, _, password = credentials.partition(":")
+    if not user or not password:
+        raise ImproperlyConfigured(
+            "ORTHANC_CREDENTIALS is not in username:password form.",
+            "Set ORTHANC_CREDENTIALS=username:password (no quotes inside the value, no spaces).",
+        )
+    if "/" in host:
+        raise ImproperlyConfigured(
+            "ORTHANC_HOST must be a bare hostname.",
+            "Remove the http(s):// prefix and any path, e.g. ORTHANC_HOST=orthanc.example.org.",
+        )
+
+    port = get_env("ORTHANC_PORT") or "80"
+    if not (port.isdigit() and 0 < int(port) < 65536):
+        raise ImproperlyConfigured(
+            f"ORTHANC_PORT is not a valid port number: {port!r}.",
+            "Use a number between 1 and 65535 (Orthanc's web port is usually 80 or 8042).",
+        )
+
+    # Percent-encode so a password containing @ / : # cannot corrupt the URL.
+    return f"http://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
 
 def all_study_uuids(orthanc_url):
 # get a list of all study uuids for a given instance
