@@ -1,3 +1,4 @@
+import os
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,3 +58,22 @@ def fake_orthanc(monkeypatch):
     yield server
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def fake_bin(tmp_path, monkeypatch):
+    """Put fake command-line tools first on PATH. Each call is appended to $FAKE_LOG as `name args...`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "fake_tools.log"
+    log.touch()
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_LOG", str(log))
+
+    def make(name, body="exit 0"):
+        script = bin_dir / name
+        script.write_text(f'#!/bin/sh\necho "{name} $*" >> "$FAKE_LOG"\n{body}\n')
+        script.chmod(0o755)
+
+    make.calls = lambda: log.read_text().splitlines()
+    return make

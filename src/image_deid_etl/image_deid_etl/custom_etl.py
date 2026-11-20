@@ -1,15 +1,19 @@
 import importlib.resources as pkg_resources
 import json
+import logging
 import os
 import sys
 import shutil
 from datetime import datetime
-from glob import glob
+from glob import glob, escape as glob_escape
 
 import pandas as pd
 import pydicom
 from dateutil.parser import parse
 
+from image_deid_etl.tools import run_tool
+
+logger = logging.getLogger(__name__)
 
 def move_suspicious_files(file_list,out_dir):
 # move files that don't match the expected data type for images
@@ -363,6 +367,8 @@ def filter_sidecars(data_dir):
             with open(file_path, 'w') as outfile:
                 json.dump(json_file, outfile)
 
+DCM2NIIX_ARGS = ['-b', 'y', '-ba', 'y', '-f', '%d', '-p', 'y', '-z', 'y', '-v', '0']
+
 def convert_dicom2nifti(data_dir):
 # dcm2niix options:
 #   -b : BIDS sidecar (y/n/o [o=only: no NIfTI], default y)
@@ -373,35 +379,43 @@ def convert_dicom2nifti(data_dir):
 #   -v : verbose (n/y or 0/1/2, default 0)
 #   -w : write behavior for name conflicts (0,1,2, default 2: 0=skip duplicates, 1=overwrite, 2=add suffix)
     acq_list = glob(data_dir+'/*/*/*')
+    failed = []
     ## convert all acquisitions using Chris Rorden's dcm2niix with anon BIDS sidecar enabled
     for acquisition in acq_list:
         # print(acquisition)
-        if glob(acquisition+'/*.nii.gz')==[]: # if there are no niftis already in the directory
-            os.system('dcm2niix -b y -ba y -f ''"%d"'' -p y -z y -v 0 ''"'+acquisition+'"'' ')
-            # if there are STILL no niftis or if dcm2niix returns an error code,
+        nifti_pattern = glob_escape(acquisition)+'/*.nii.gz' # escape: series names can contain [ ] * ?
+        if glob(nifti_pattern)==[]: # if there are no niftis already in the directory
+            exit_code = run_tool(['dcm2niix', *DCM2NIIX_ARGS, acquisition])
+            # if there are STILL no niftis,
             # try decompressing the DICOMs first with the GDCM tool gdcmconv
             # (this should handle errors with JPEG2000 compression in OpenJPEG within dcm2niix)
-            exit_code = os.popen('echo $?').readlines()[0].strip('\n')
-            if (glob(acquisition+'/*.nii.gz')==[]) or (exit_code != '0'): 
-                for file_path in glob(acquisition+'/*.dcm'): # for each DICOM file
-                    os.system(f'gdcmconv -w "{file_path}" "{file_path}"  ') # -w flag for decompression
-                os.system('dcm2niix -w 1 -b y -ba y -f ''"%d"'' -p y -z y -v 0 ''"'+acquisition+'"'' ') # now re-try the conversion
+            # shortcut: only a missing NIfTI (not dcm2niix's exit code) triggers the fallback. The old exit-code
+            # check read `echo $?` from a fresh shell (always 0), so this is what actually ran; gdcmconv rewrites
+            # the DICOMs in place, so widening the trigger is a decision for the pipeline owners.
+            if glob(nifti_pattern)==[]:
+                logger.warning("dcm2niix exited %s without producing a NIfTI for acquisition '%s'; decompressing with gdcmconv and retrying.", exit_code, os.path.basename(acquisition))
+                for file_path in glob(glob_escape(acquisition)+'/*.dcm'): # for each DICOM file
+                    run_tool(['gdcmconv', '-w', file_path, file_path]) # -w flag for decompression
+                run_tool(['dcm2niix', '-w', '1', *DCM2NIIX_ARGS, acquisition]) # now re-try the conversion
+                if glob(nifti_pattern)==[]:
+                    failed.append(os.path.basename(acquisition))
             # add voxel dimensions to sidecar
-            if glob(acquisition+'/*.nii.gz'): # if there are NIfTIs for this acquisition
-                sidecars = glob(acquisition+'/*.json')
+            if glob(nifti_pattern): # if there are NIfTIs for this acquisition
+                sidecars = glob(glob_escape(acquisition)+'/*.json')
                 for json_path in sidecars: # loop through sidecars & add in voxel dim's
                     try:
-                        json_file = json.load(open(json_path,'r'))
-                        for file in glob(acquisition+'/*.dcm'): # loop through DICOMs until find necessary tags
+                        with open(json_path,'r') as sidecar_file:
+                            json_file = json.load(sidecar_file)
+                        for file in glob(glob_escape(acquisition)+'/*.dcm'): # loop through DICOMs until find necessary tags
                             ds = pydicom.read_file(file) # os.path.join(root, file)
                             try:
                                 pix_spacing = ds[0x28,0x30].value # Pixel Spacing Description (0028,0030)
-                            except:
+                            except KeyError:
                                 pix_spacing=[]
                             try:
                                 # slice_thick = ds[0x18,0x50].value # Slice Thickness (0018,0050)
                                 slice_thick = ds[0x18,0x88].value # Spacing Between Slices (0018,0088)
-                            except:
+                            except KeyError:
                                 slice_thick=[]
                             if (pix_spacing!=[]) and (slice_thick!=[]):
                                 json_file['dim1']=pix_spacing[0]
@@ -410,8 +424,10 @@ def convert_dicom2nifti(data_dir):
                                 with open(json_path, 'w') as outfile:
                                     json.dump(json_file, outfile)
                                 break
-                    except:
-                        continue
+                    except Exception as error: # voxel dimensions are an extra; never fail a study over them
+                        logger.warning("Could not add voxel dimensions to sidecar '%s': %s", os.path.basename(json_path), error)
+    if failed:
+        logger.warning("dcm2niix produced no NIfTI for %d of %d acquisition(s): %s", len(failed), len(acq_list), ", ".join(failed))
 
 
 def closest(lst, K):
