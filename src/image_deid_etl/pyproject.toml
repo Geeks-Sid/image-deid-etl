@@ -1,3 +1,11 @@
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+# Only rules that catch real crashes (syntax errors, undefined names). The legacy code base is
+# not style-clean, so broader rules would make the CI gate fail on code nobody touched.
+select = ["E9", "F63", "F7", "F82"]
