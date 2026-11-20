@@ -4,7 +4,7 @@ import logging.config
 import os
 import sys
 import tempfile
-from glob import glob
+from glob import glob, escape as glob_escape
 
 import boto3
 import flywheel
@@ -17,37 +17,17 @@ from image_deid_etl.database import (
     import_uuids_from_set,
     get_all_processed_uuids,
 )
-from image_deid_etl.exceptions import ImproperlyConfigured
+from image_deid_etl.config import require, require_env
+from image_deid_etl.exceptions import DataError, FlywheelError, ImageDeidError, ImproperlyConfigured, redact
+from image_deid_etl.tools import run_tool
 from image_deid_etl.main_pipeline import validate_info, run_deid
 from image_deid_etl.orthanc import get_orthanc_url, get_uuids, download_unpack_copy
 from image_deid_etl.custom_ambra import download_and_extract_study
 
 ENVIRONMENT = os.getenv("IMAGE_DEID_ETL_ENV", "Development")
 VALID_ENVIRONMENTS = ("Production", "Staging", "Development")
-if ENVIRONMENT not in VALID_ENVIRONMENTS:
-    raise ImproperlyConfigured(
-        f"Invalid ENVIRONMENT provided, must be one of {VALID_ENVIRONMENTS}."
-    )
-
+# Validated in main(), not here, so a typo produces a message instead of an import-time traceback.
 DEBUG = ENVIRONMENT == "Development"
-
-FLYWHEEL_API_KEY = os.getenv("FLYWHEEL_API_KEY")
-if FLYWHEEL_API_KEY is None:
-    raise ImproperlyConfigured("You must supply a FLYWHEEL_API_KEY.")
-
-FLYWHEEL_ON_PREM_API_KEY = os.getenv("FLYWHEEL_ON_PREM_API_KEY")
-
-FLYWHEEL_GROUP = os.getenv("FLYWHEEL_GROUP")
-if FLYWHEEL_GROUP is None:
-    raise ImproperlyConfigured(
-        "You must supply a valid Flywheel group in FLYWHEEL_GROUP."
-    )
-
-PHI_DATA_BUCKET_NAME = os.getenv("PHI_DATA_BUCKET_NAME")
-if PHI_DATA_BUCKET_NAME is None:
-    raise ImproperlyConfigured(
-        "You must supply a valid S3 bucket in PHI_DATA_BUCKET_NAME."
-    )
 
 # Configure Python's logging module. The Django project does a fantastic job explaining how logging works:
 # https://docs.djangoproject.com/en/4.0/topics/logging/
@@ -300,6 +280,19 @@ def run(args) -> int:
 
     return 0
 
+def _flywheel_client():
+    """Cloud Flywheel SDK client; a bad key fails here with a fix instead of deep inside a later call."""
+    api_key = require("FLYWHEEL_API_KEY")
+    try:
+        return flywheel.Client(api_key)
+    except (flywheel.ApiException, ValueError) as error:
+        raise FlywheelError(
+            "Flywheel did not accept FLYWHEEL_API_KEY.",
+            "Generate a new key from your Flywheel profile. It must be a key for the site this tool uploads to "
+            "(cloud Flywheel for NIfTIs; the on-prem key is FLYWHEEL_ON_PREM_API_KEY).",
+        ) from error
+
+
 def change_fw_proj_version(args, ver_label) -> int:
     from image_deid_etl.custom_flywheel import confirm_proj_exists
     source_path = f"{args.program}/{args.site}/NIfTIs/"
@@ -319,16 +312,18 @@ def change_fw_proj_version(args, ver_label) -> int:
         os.rename(proj_path, new_path)
 
     # make sure the project exists on the Flywheel instance (if not, create a new project)
-    fw_client = flywheel.Client(api_key=FLYWHEEL_API_KEY)
-    confirm_proj_exists(fw_client, FLYWHEEL_GROUP, source_path)
+    fw_client = _flywheel_client()
+    confirm_proj_exists(fw_client, require("FLYWHEEL_GROUP"), source_path)
 
-def upload2fw(args, nifti_flag) -> int:
+def upload2fw(args, nifti_flag=1) -> int:
+    """Upload NIfTIs (nifti_flag) to cloud Flywheel, or identified DICOMs to on-prem Flywheel. Returns the `fw` exit code."""
+    group = require("FLYWHEEL_GROUP")
     # This is a hack so that the Flywheel CLI can consume credentials from the
     # environment.
     with tempfile.TemporaryDirectory() as flywheel_user_home:
         logger.info(f"Writing fake Flywheel CLI credentials to {flywheel_user_home}...")
         # The Flywheel CLI will look for its config directory at this path.
-        os.putenv("FLYWHEEL_USER_HOME", flywheel_user_home)
+        fw_env = {**os.environ, "FLYWHEEL_USER_HOME": flywheel_user_home}
         # Create the fake config directory.
         os.makedirs(f"{flywheel_user_home}/.config/flywheel/", exist_ok=True)
 
@@ -336,68 +331,94 @@ def upload2fw(args, nifti_flag) -> int:
         if nifti_flag:
             # Write our Flywheel credentials to JSON in the config directory.
             with open(f"{flywheel_user_home}/.config/flywheel/user.json", "w") as f:
-                json.dump({"key": FLYWHEEL_API_KEY, "root": False}, f, ensure_ascii=False)
+                json.dump({"key": require("FLYWHEEL_API_KEY"), "root": False}, f, ensure_ascii=False)
 
             source_path = f"{args.program}/{args.site}/NIfTIs/"
 
-            if not os.path.exists(source_path):
-                raise FileNotFoundError(
-                    f"ERROR AT upload2fw: {source_path} directory does not exist. Is sub_mapping empty?"
+            if not os.path.isdir(source_path):
+                raise DataError(
+                    f"{source_path} does not exist, so there is nothing to upload.",
+                    "The de-identification step produced no NIfTIs, usually because the subject mapping was empty; "
+                    "check the missing_*.csv files in the files/ directory.",
+                )
+            fw_projects = next(os.walk(source_path))[1]
+            if not fw_projects:
+                raise DataError(
+                    f"{source_path} contains no project folders, so there is nothing to upload.",
+                    "Every acquisition was filtered out or quarantined; check NIfTIs_to_check/ and NIfTIs_short_json/.",
                 )
 
-            for fw_project in next(os.walk(source_path))[1]:  # for each project dir
+            # Ingest every project even if one fails, and report the first failure.
+            retcode = 0
+            for fw_project in fw_projects:  # for each project dir
                 proj_path = os.path.join(source_path, fw_project)
-                # return error if fw ingest command fails
-                
-                retcode = os.system(
-                    f"fw ingest folder --no-audit-log --group {FLYWHEEL_GROUP} --project {fw_project} --skip-existing -y --quiet {proj_path}"
+                project_retcode = run_tool(
+                    ["fw", "ingest", "folder", "--no-audit-log", "--group", group, "--project", fw_project,
+                     "--skip-existing", "-y", "--quiet", proj_path],
+                    env=fw_env,
                 )
+                if project_retcode != 0:
+                    logger.error("fw ingest failed for project '%s' (exit code %d).", fw_project, project_retcode)
+                    retcode = retcode or project_retcode
         else:
-            if FLYWHEEL_ON_PREM_API_KEY is None:
-                raise ImproperlyConfigured("You must supply a FLYWHEEL_ON_PREM_API_KEY.")
-
             # Write our Flywheel credentials to JSON in the config directory.
             with open(f"{flywheel_user_home}/.config/flywheel/user.json", "w") as f:
-                json.dump({"key": FLYWHEEL_ON_PREM_API_KEY, "root": False}, f, ensure_ascii=False)
+                json.dump({"key": require("FLYWHEEL_ON_PREM_API_KEY"), "root": False}, f, ensure_ascii=False)
 
             # define on-prem Flywheel project
             source_path = f"{args.program}/{args.site}/DICOMs/"
-            if args.dicom_source_ambra:
+            if getattr(args, "dicom_source_ambra", False):
                 fw_project = 'Ambra_landing_zone'
             else:
                 fw_project = 'CHOP_raw_data'
 
             # handle missing PatientID
-            patient_id = glob(f"{source_path}/*/")[0].split('/')[-2]
-            if patient_id == 'Unknown Patient':
-                subject_label = 'Unknown_Patient'
-                subject_string = f' --subject {subject_label}'
-            else:
-                subject_string = ''
-            # run the Flywheel CLI for ingest
-            retcode = os.system(
-                    f"fw ingest dicom {source_path} {FLYWHEEL_GROUP} {fw_project} --no-audit-log --skip-existing -y --quiet{subject_string}"
+            patient_ids = sorted(os.path.basename(p.rstrip('/')) for p in glob(f"{glob_escape(source_path)}*/"))
+            if not patient_ids:
+                raise DataError(
+                    f"No DICOM folders found in {source_path}, so there is nothing to upload.",
+                    "The study may have been skipped by modality (see --skip-modalities) or contained only OT/SR/XA/US series.",
                 )
+            has_unknown = 'Unknown Patient' in patient_ids
+            if has_unknown and len(patient_ids) > 1:
+                # `--subject` applies to the whole ingest, so a mixed folder would mislabel real patients.
+                raise DataError(
+                    f"DICOMs without a PatientID ('Unknown Patient') are mixed with other patients' DICOMs in {source_path}.",
+                    f"Uploading them together would file every patient under subject Unknown_Patient. Clear leftovers from earlier "
+                    f"runs (rm -rf {source_path}) and run the Unknown Patient study on its own.",
+                )
+            subject_args = ['--subject', 'Unknown_Patient'] if has_unknown else []
+            # run the Flywheel CLI for ingest
+            retcode = run_tool(
+                ["fw", "ingest", "dicom", source_path, group, fw_project, "--no-audit-log", "--skip-existing", "-y",
+                 "--quiet", *subject_args],
+                env=fw_env,
+            )
     return retcode
 
 
 def add_fw_metadata(args) -> int:
     local_path = f"{args.program}/{args.site}/"
 
-    fw_client = flywheel.Client(FLYWHEEL_API_KEY)
+    fw_client = _flywheel_client()
 
-    inject_sidecar_metadata(fw_client, FLYWHEEL_GROUP, local_path + "NIfTIs/")
+    inject_sidecar_metadata(fw_client, require("FLYWHEEL_GROUP"), local_path + "NIfTIs/")
 
     return 0
 
 
 def s3_backup_niftis(args) -> int:
-    local_path = f"{args.program}/{args.site}/"
-    s3_path = (
-        f"s3://{PHI_DATA_BUCKET_NAME}/imaging/radiology/{args.program}/{args.site}/"
-    )
+    bucket = require("PHI_DATA_BUCKET_NAME")
+    local_path = f"{args.program}/{args.site}/NIfTIs/"
+    if not os.path.isdir(local_path):
+        raise DataError(
+            f"{local_path} does not exist, so there is nothing to back up.",
+            "Run `image-deid-etl run` first, or check --program/--site.",
+        )
+    s3_path = f"s3://{bucket}/imaging/radiology/{args.program}/{args.site}/NIfTIs/"
 
-    return os.system("aws s3 sync " + local_path + "NIfTIs/ " + s3_path + "NIfTIs/")
+    # Returns aws's real exit code; os.system's wait status (code << 8) became exit status 0 in sys.exit().
+    return run_tool(["aws", "s3", "sync", local_path, s3_path])
 
 
 def main() -> int:

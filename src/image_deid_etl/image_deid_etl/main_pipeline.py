@@ -4,7 +4,10 @@ import pandas as pd
 from datetime import datetime
 import os
 
-from image_deid_etl.exceptions import ImproperlyConfigured
+import botocore.exceptions
+
+from image_deid_etl.config import require
+from image_deid_etl.exceptions import DataError
 from image_deid_etl.external_data_handling import *
 from image_deid_etl.images_no_save import *
 import sys
@@ -12,12 +15,6 @@ import sys
 logger = logging.getLogger(__name__)
 
 todays_date = datetime.now().strftime('%Y-%m-%d')
-
-SUBJECT_ID_MAPPING_PATH = os.getenv("SUBJECT_ID_MAPPING_PATH")
-if SUBJECT_ID_MAPPING_PATH is None:
-    raise ImproperlyConfigured(
-        "You must supply a valid string path in SUBJECT_ID_MAPPING_PATH."
-    )
 
 
 def subject_info(local_path, program, file_dir, validate=0):
@@ -29,12 +26,16 @@ def subject_info(local_path, program, file_dir, validate=0):
     sub_missing_proj=pd.DataFrame()
     if program == 'cbtn':
         # get CBTN Subject IDs
+        mapping_path = require("SUBJECT_ID_MAPPING_PATH")
         try:
-            cbtn_all_df = pd.read_csv(SUBJECT_ID_MAPPING_PATH)
-            logger.info(f'Using CBTN-all file: {SUBJECT_ID_MAPPING_PATH}')
-        except IndexError as error:
-            logger.error("Missing CBTN subject ID .csv file from internal EIG database: %r", error)
-            sys.exit(1)
+            cbtn_all_df = pd.read_csv(mapping_path)
+            logger.info(f'Using CBTN-all file: {mapping_path}')
+        except (OSError, ValueError, botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError) as error:
+            raise DataError(
+                f"Cannot read the subject ID mapping CSV at SUBJECT_ID_MAPPING_PATH ({type(error).__name__}).",
+                "Check the path exists and is a CSV with CBTN Subject ID, MRN, First Name, Last Name, DOB columns. "
+                "For an s3:// path, your AWS SSO session may have expired: run `aws sso login --profile <AWS_PROFILE>`.",
+            ) from error
         try:
             sub_mapping,sub_missing_c_ids,sub_missing_ses = get_subject_mapping_cbtn(logger, cbtn_all_df,sub_info,local_path)
         except ValueError as error:
