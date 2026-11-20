@@ -30,9 +30,14 @@ from image_deid_etl.exceptions import (
 )
 from image_deid_etl.tools import run_tool
 from image_deid_etl.ids import validate_study_ids
+from image_deid_etl import __version__
 from image_deid_etl.main_pipeline import validate_info, run_deid
 from image_deid_etl.orthanc import get_orthanc_url, get_uuids, download_unpack_copy
 from image_deid_etl.custom_ambra import download_and_extract_study
+
+# Set at image build time (see the Dockerfile) so logs and --version identify the exact build.
+BUILD = os.getenv("IMAGE_DEID_ETL_GIT_COMMIT", "unknown")
+VERSION = f"{__version__} (build {BUILD})"
 
 ENVIRONMENT = os.getenv("IMAGE_DEID_ETL_ENV", "Development")
 VALID_ENVIRONMENTS = ("Production", "Staging", "Development")
@@ -272,7 +277,7 @@ def run(args) -> int:
         # Rollbar payload.
         # https://docs.rollbar.com/docs/custom-data
         def payload_handler(payload):
-            payload["data"]["custom"] = {"uuid": args.uuid}
+            payload["data"]["custom"] = {"uuid": args.uuid, "version": VERSION}
             return payload
 
         rollbar.events.add_payload_handler(payload_handler)
@@ -566,6 +571,7 @@ def main() -> int:
         parser.print_help()
         return 2
 
+    parser.add_argument("--version", action="version", version=f"image-deid-etl {VERSION}")
     parser.set_defaults(func=no_command, needs=lambda args: ())
 
     subparsers = parser.add_subparsers()
@@ -664,6 +670,7 @@ def main() -> int:
                 f"IMAGE_DEID_ETL_ENV={ENVIRONMENT!r} is not valid.",
                 f"Use one of: {', '.join(VALID_ENVIRONMENTS)}.",
             )
+        logger.info("image-deid-etl %s", VERSION)
         require_env(*args.needs(args))
         return args.func(args)
     except ImageDeidError as error:

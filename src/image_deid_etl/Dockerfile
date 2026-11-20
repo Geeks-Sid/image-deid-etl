@@ -93,6 +93,10 @@ RUN set -ex \
   # https://pip.pypa.io/en/stable/cli/pip_install/#editable-installs
   && pip install --editable .
 
+# Recorded so `image-deid-etl --version` and the logs identify the exact build (scripts/cibuild passes GIT_COMMIT).
+ARG GIT_COMMIT=unknown
+ENV IMAGE_DEID_ETL_GIT_COMMIT=$GIT_COMMIT
+
 # Install the AWS CLI version 2.
 COPY --from=awscli2-builder /usr/local/aws-cli/ /usr/local/aws-cli/
 COPY --from=awscli2-builder /aws-cli-bin/ /usr/local/bin/

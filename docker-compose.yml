@@ -13,7 +13,10 @@ services:
 
   image-deid-etl:
     image: image-deid-etl
-    build: ./src/image_deid_etl
+    build:
+      context: ./src/image_deid_etl
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     environment:
       - AWS_PROFILE
       - AWS_JOB_DEFINITION=${AWS_JOB_DEFINITION:-jobImageDeidEtl}
