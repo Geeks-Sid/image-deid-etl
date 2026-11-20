@@ -421,6 +421,23 @@ def s3_backup_niftis(args) -> int:
     return run_tool(["aws", "s3", "sync", local_path, s3_path])
 
 
+def _run_needs(args):
+    """Variables `run` needs for the chosen source/destination, so a missing one fails before any download."""
+    if args.batch:
+        return ("AWS_JOB_QUEUE", "AWS_JOB_DEFINITION")
+    if args.dicom_source_ambra:
+        needs = ["AMBRA_HOST_URL", "AMBRA_USERNAME", "AMBRA_PASSWORD"]
+    else:
+        needs = ["ORTHANC_CREDENTIALS", "ORTHANC_HOST", "DATABASE_URL"]
+    if args.send_to_hipaa_flywheel:
+        needs += ["FLYWHEEL_ON_PREM_API_KEY", "FLYWHEEL_GROUP"]
+    else:
+        needs += ["FLYWHEEL_API_KEY", "FLYWHEEL_GROUP"]
+        if args.program == "cbtn":
+            needs.append("SUBJECT_ID_MAPPING_PATH")
+    return tuple(needs)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="A WIP tool to assist with reading DICOM images from Orthanc, conversion to anonymized NIfTI "
@@ -440,12 +457,16 @@ def main() -> int:
         default="chop",
         help="site namespace",
     )
-    parser.set_defaults(func=lambda x: parser.print_usage())
+    def no_command(args):
+        parser.print_help()
+        return 2
+
+    parser.set_defaults(func=no_command, needs=lambda args: ())
 
     subparsers = parser.add_subparsers()
 
     parser_initdb = subparsers.add_parser("initdb")
-    parser_initdb.set_defaults(func=initdb)
+    parser_initdb.set_defaults(func=initdb, needs=lambda args: ("DATABASE_URL",))
 
     parser_import_uuids = subparsers.add_parser("importuuids")
     parser_import_uuids.add_argument(
@@ -453,7 +474,7 @@ def main() -> int:
         type=argparse.FileType("r"),
         help="JSON file containing Orthanc UUIDs to process",
     )
-    parser_import_uuids.set_defaults(func=import_uuids)
+    parser_import_uuids.set_defaults(func=import_uuids, needs=lambda args: ("DATABASE_URL",))
 
     parser_check = subparsers.add_parser("check")
     parser_check.add_argument(
@@ -473,10 +494,14 @@ def main() -> int:
         action="store_true",
         help="returns a newline-delimited list of unprocessed UUIDs",
     )
-    parser_check.set_defaults(func=check)
+    parser_check.set_defaults(
+        func=check, needs=lambda args: ("DATABASE_URL", "ORTHANC_CREDENTIALS", "ORTHANC_HOST")
+    )
 
     parser_validate = subparsers.add_parser("validate", help="check sub/ses mapping")
-    parser_validate.set_defaults(func=validate)
+    parser_validate.set_defaults(
+        func=validate, needs=lambda args: ("SUBJECT_ID_MAPPING_PATH",) if args.program == "cbtn" else ()
+    )
 
     parser_run = subparsers.add_parser(
         "run",
@@ -507,26 +532,42 @@ def main() -> int:
     parser_run.add_argument(
         "uuid", nargs="+", help="space-delimited list of UUIDs to process"
     )
-    parser_run.set_defaults(func=run)
+    parser_run.set_defaults(func=run, needs=_run_needs)
 
     parser_upload2fw = subparsers.add_parser(
         "upload2fw",
         help="upload results to Flywheel, when complete",
     )
-    parser_upload2fw.set_defaults(func=upload2fw)
+    parser_upload2fw.set_defaults(func=upload2fw, needs=lambda args: ("FLYWHEEL_API_KEY", "FLYWHEEL_GROUP"))
 
     parser_add_fw_metadata = subparsers.add_parser(
         "add-fw-metadata", help="add metadata in JSON sidecars to NIfTIs on Flywheel"
     )
-    parser_add_fw_metadata.set_defaults(func=add_fw_metadata)
+    parser_add_fw_metadata.set_defaults(
+        func=add_fw_metadata, needs=lambda args: ("FLYWHEEL_API_KEY", "FLYWHEEL_GROUP")
+    )
 
     parser_s3_backup_niftis = subparsers.add_parser(
         "s3-backup-niftis", help="copies NIfTIs to S3"
     )
-    parser_s3_backup_niftis.set_defaults(func=s3_backup_niftis)
+    parser_s3_backup_niftis.set_defaults(func=s3_backup_niftis, needs=lambda args: ("PHI_DATA_BUCKET_NAME",))
 
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        if ENVIRONMENT not in VALID_ENVIRONMENTS:
+            raise ImproperlyConfigured(
+                f"IMAGE_DEID_ETL_ENV={ENVIRONMENT!r} is not valid.",
+                f"Use one of: {', '.join(VALID_ENVIRONMENTS)}.",
+            )
+        require_env(*args.needs(args))
+        return args.func(args)
+    except ImageDeidError as error:
+        # One readable message with its fix instead of a traceback; redact() keeps credentials out of logs and Rollbar.
+        logger.error("%s", redact(error))
+        return error.exit_code
+    except KeyboardInterrupt:
+        logger.error("Interrupted; nothing further was processed or marked as processed.")
+        return 130
 
 
 if __name__ == "__main__":
