@@ -39,10 +39,19 @@ def subject_info(local_path, program, file_dir, validate=0):
         try:
             sub_mapping,sub_missing_c_ids,sub_missing_ses = get_subject_mapping_cbtn(logger, cbtn_all_df,sub_info,local_path)
         except ValueError as error:
-            logger.error("Error in getting CBTN subject mapping: %r", error)
-            sys.exit(1)
+            # Was logger.error + sys.exit(1), which skipped main()'s error handling and gave no hint.
+            raise DataError(
+                f"Could not build the CBTN subject mapping ({error}).",
+                "Check the SUBJECT_ID_MAPPING_PATH CSV has CBTN Subject ID, MRN, First Name, Last Name and DOB columns "
+                "with parseable dates, and that the study DICOMs have a StudyDate and PatientBirthDate or a DOB in the CSV.",
+            ) from error
     elif program == 'corsica':
         corsica_fn='corsica_identified_mapping.csv'
+        if not os.path.exists(corsica_fn):
+            raise DataError(
+                f"The Corsica mapping file {corsica_fn} was not found in the working directory.",
+                "Place it next to where you run image-deid-etl (inside the container, /usr/local/src) and re-run.",
+            )
         sub_mapping,sub_missing_c_ids,sub_missing_ses = get_subject_mapping_corsica(corsica_fn,sub_info,local_path,program,'Patient_Name') # MRN or Patient_Name
     # account for missing subject labels
     if not sub_missing_c_ids.empty:
@@ -125,10 +134,10 @@ def run_deid(local_path, program):
         convert_dicom2nifti(local_path+'DICOMs/') # skips acquisition directories w/niftis already in them
         filter_sidecars(local_path+'DICOMs/')
         if sub_mapping.empty:
-            raise FileNotFoundError(
-                f"'NIfTI files created but no subject mapping to use. Target directory cannot be created. Exiting..."
+            raise DataError(
+                "NIfTI files were created but there is no subject mapping to place them under.",
+                "No study could be matched to a subject; see the missing_*.csv files in the files/ directory.",
             )
-            sys.exit(1)
         else:
          # move ouput files to c-id/session directories and clean of acqusition + file names
          # move files w/short JSON sidecars to NIfTIs_short_json/

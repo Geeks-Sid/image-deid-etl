@@ -11,6 +11,7 @@ import pandas as pd
 import pydicom
 from dateutil.parser import parse
 
+from image_deid_etl.exceptions import DataError
 from image_deid_etl.tools import run_tool
 
 logger = logging.getLogger(__name__)
@@ -68,11 +69,14 @@ def get_subject_info_dir(data_dir):
 # uses local directory structure to return a list of MRNs & accessions (as a pandas df)
 # assumes structure: {data_dir}/{sub}/{ses} where sub = {mrn ... ...} & ses = {accession ... ...}
     dir_list = glob(data_dir+'/*/*') # sessions
-    dir_list = [x.strip(data_dir) for x in dir_list] # remove the parent dir from the strings
-    mrns = [x.split(' ')[0] for x in dir_list] # grab only first part of [MRN LastName FirstName]
+    # relpath, not str.strip(data_dir): strip() removes any *characters* found in data_dir, which also ate leading
+    # letters of the MRN (e.g. 'MR123' -> 'R123') and made the subject unmatchable.
+    dir_list = [os.path.relpath(x, data_dir) for x in dir_list] # remove the parent dir from the strings
+    subject_dirs = [x.split('/')[0].split(' ') for x in dir_list] # [MRN, LastName, FirstName]; shorter for e.g. 'Unknown Patient'
+    mrns = [i[0] for i in subject_dirs] # grab only first part of [MRN LastName FirstName]
     mrns = [i.lstrip('0') if i.startswith('0') else i for i in mrns] # strip leading 0s from any mrn
-    last_names = [x.split(' ')[1] for x in dir_list]
-    first_names = [x.split(' ')[2].split('/')[0] for x in dir_list]
+    last_names = [i[1] if len(i) > 1 else '' for i in subject_dirs]
+    first_names = [i[2] if len(i) > 2 else '' for i in subject_dirs]
     accessions = [x.split('/')[1].split(' ')[0] for x in dir_list]
     return pd.DataFrame({'mrn': mrns, 'accession_num': accessions, 'first_name':first_names, 'last_name':last_names})
 
@@ -314,11 +318,11 @@ def get_subject_mapping_cbtn(logger, cbtn_df,sub_info,data_dir):
                 dob = []
                 patient_mrn = mrn_append_zeros([str(row['MRN'])])[0]
                 patient_uuid = get_patient_uuid_from_mrn(orthanc_url, patient_mrn)
-                try:
-                    patient_metadata = get_patient_metadata(orthanc_url, patient_uuid[0])
-                except ValueError as error:
-                    logger.error(f"Unable to find patient metadata in Orthanc based on patient_uuid: {patient_uuid}", error)
-                    sys.exit(1)
+                if not patient_uuid:
+                    # Previously patient_uuid[0] raised IndexError; the CBTN-all DOB below is the next fallback.
+                    logger.warning("No Orthanc patient matches a study's MRN; falling back to the DOB in the subject ID mapping.")
+                    continue
+                patient_metadata = get_patient_metadata(orthanc_url, patient_uuid[0])
                 if 'PatientBirthDate' in patient_metadata['MainDicomTags'].keys():
                     dob = patient_metadata['MainDicomTags']['PatientBirthDate']
                 else:
@@ -361,7 +365,15 @@ def filter_sidecars(data_dir):
         for file in matches:
             file_path=os.path.join(root,file)
             print(file_path)
-            json_file = json.load(open(file_path,'r'), strict=False)
+            try:
+                with open(file_path,'r') as sidecar_file:
+                    json_file = json.load(sidecar_file, strict=False)
+            except (OSError, ValueError) as error:
+                # Fail closed: skipping would leave a sidecar that may still hold PHI fields to be uploaded.
+                raise DataError(
+                    f"Cannot read sidecar '{file}' to remove PHI fields from it ({type(error).__name__}).",
+                    "Nothing was uploaded. Delete the acquisition or its sidecar, or reconvert it, then re-run.",
+                ) from error
             for field in fields_to_remove:
                 delete_json_field(json_file,field)
             with open(file_path, 'w') as outfile:
@@ -544,7 +556,14 @@ def structure_nifti_files(data_dir,sub_mapping,output_dir,program):
             sidecar_fn = glob(acq+'/*.json')
             if (sidecar_fn) and ('dcm2nii_invalidName' not in sidecar_fn[0]):
                 sidecar_fn=sidecar_fn[0]
-                sidecar = json.load(open(sidecar_fn))
+                try:
+                    with open(sidecar_fn) as sidecar_file:
+                        sidecar = json.load(sidecar_file)
+                except (OSError, ValueError) as error:
+                    raise DataError(
+                        f"Cannot read the sidecar '{os.path.basename(sidecar_fn)}' needed to label an acquisition ({type(error).__name__}).",
+                        "Nothing was uploaded. Reconvert or remove that acquisition and re-run.",
+                    ) from error
                 print(sidecar_fn)
                 try:
                     if sidecar['Modality']!='CT':
@@ -574,6 +593,11 @@ def structure_nifti_files(data_dir,sub_mapping,output_dir,program):
                     (not (any(x in acq_label.lower() for x in ['dose_report','dose report','dosereport']))) and \
                     ('protocol' not in acq_label.lower()) and \
                     ('capture' not in acq_label.lower()):
+                    if 'SeriesNumber' not in sidecar:
+                        raise DataError(
+                            f"Sidecar '{os.path.basename(sidecar_fn)}' has no SeriesNumber, so its acquisition cannot be labelled.",
+                            "Nothing was uploaded. Move that acquisition aside (dcm2niix could not read its DICOM header) and re-run.",
+                        )
                     series_num = str(sidecar['SeriesNumber'])
                     if len(series_num) == 1:
                         series_num = '0'+series_num
