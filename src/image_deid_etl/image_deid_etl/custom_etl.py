@@ -453,6 +453,14 @@ def get_fw_proj_cbtn(cbtn_df,sub_mapping):
 #   (based on a mapping dictionary).
     cbtn_df = cbtn_df[['CBTN Subject ID','Age at Event Days','Diagnoses']]
     proj_mapping = json.load(pkg_resources.open_text(__package__, 'diagnosis_mapping.json'))
+    def fw_project(diagnosis):
+        try:
+            return proj_mapping[diagnosis]
+        except KeyError:
+            raise DataError(
+                f"CBTN-all diagnosis '{diagnosis}' has no Flywheel project in diagnosis_mapping.json.",
+                "Add it to src/image_deid_etl/image_deid_etl/diagnosis_mapping.json and re-run.",
+            ) from None
     sub_list = sub_mapping['C_ID'].values.tolist()
     session_list = sub_mapping['session_label'].values.tolist()
     age_at_imaging = [i.split('d_')[0] for i in session_list] # extract age-at-imaging from session label for *all* subjects
@@ -472,17 +480,17 @@ def get_fw_proj_cbtn(cbtn_df,sub_mapping):
                     sub_rows = sub_rows[sub_rows['Diagnoses']!='Supratentorial or Spinal Cord PNET']     # remove "PNET" rows                
             if sub_rows.empty:
                 diagnosis_to_use='Not Reported'
-                fw_projects.append(proj_mapping[diagnosis_to_use]) # use hard-coded dictionary to map to fw-proj label
+                fw_projects.append(fw_project(diagnosis_to_use)) # use hard-coded dictionary to map to fw-proj label
             elif (len(sub_rows['Diagnoses'].unique()) == 1):
                 diagnosis_to_use=sub_rows['Diagnoses'].unique().tolist()[0]
-                fw_projects.append(proj_mapping[diagnosis_to_use]) # use hard-coded dictionary to map to fw-proj label                
+                fw_projects.append(fw_project(diagnosis_to_use)) # use hard-coded dictionary to map to fw-proj label
             else:
                 # use the age-in-days at imaging (from the session labels) to find the row with the closest age-at-diagnosis value
                 closest_diagnosis = closest(sub_rows['Age at Event Days'].values.astype(int).tolist(), int(age_at_imaging[ind])) # closest age row
                 # grab the diagnosis label for that row
                 diagnosis_to_use = sub_rows[sub_rows['Age at Event Days']==str(closest_diagnosis)]['Diagnoses'].tolist()[0]
                 # map to the FW-project labels
-                fw_projects.append(proj_mapping[diagnosis_to_use]) # use hard-coded dictionary to map to fw-proj label
+                fw_projects.append(fw_project(diagnosis_to_use)) # use hard-coded dictionary to map to fw-proj label
         ind+=1
     sub_mapping['fw_proj'] = fw_projects # add column to output
     subs_no_proj = sub_mapping[sub_mapping['fw_proj']==missing_tag].reset_index(drop=True)

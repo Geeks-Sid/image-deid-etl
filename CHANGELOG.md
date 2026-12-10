@@ -40,6 +40,7 @@ and the project uses [Semantic Versioning](https://semver.org/). The version liv
 - `change_fw_proj_version` was not idempotent (`LGG_v2_v2`, or a crash on rerun).
 - CT classification in Flywheel: `.bvec` was classified as `.bval` and file stems were corrupted by `.strip('nii.gz')`.
 - A sidecar that cannot be parsed now stops the run instead of leaving PHI fields in a file that would be uploaded.
+- A CBTN-all diagnosis with no entry in `diagnosis_mapping.json` stops the study with a message naming the diagnosis and the file, instead of a bare `KeyError`.
 
 ### Removed
 
