@@ -37,13 +37,16 @@ class _Group(dict):
 
 
 class FakeAcquisition:
-    def __init__(self, label, file_names):
+    def __init__(self, label, file_names, missing=()):
         self.label = label
+        self.missing = missing
         self.files = [SimpleNamespace(name=n) for n in file_names]
         self.classified = []
         self.info = {}
 
     def get_file(self, name):
+        if name in self.missing:  # the real SDK returns None for a file that is not on Flywheel
+            return None
         return SimpleNamespace(update_info=lambda metadata: self.info.update(metadata))
 
     def replace_file_classification(self, name, classification, modality=None):
@@ -114,3 +117,20 @@ def test_session_missing_on_flywheel_suggests_rerunning_add_fw_metadata(tmp_path
 def test_empty_output_directory_is_a_no_op(tmp_path):
     (tmp_path / "NIfTIs").mkdir()
     inject_sidecar_metadata(FakeClient(), "d3b", f"{tmp_path}/NIfTIs/")
+
+
+@pytest.mark.parametrize("bad_sidecar", [
+    {"SeriesNumber": 1, "SeriesDescription": "t1"},  # valid, but its NIfTI is not on Flywheel
+    "{not json",
+])
+def test_one_bad_sidecar_does_not_stop_injection_for_the_rest_of_the_session(tmp_path, bad_sidecar):
+    # Regression: a missing NIfTI (get_file -> None) or an unreadable sidecar aborted the whole session.
+    session = tmp_path / "NIfTIs" / "LGG_v2" / "SUB1" / "100d_B_brain"
+    for folder, name, content in [("01 - t1", "bad.json", bad_sidecar), ("02 - t2", "good.json", {"SeriesNumber": 2, "SeriesDescription": "t2"})]:
+        (session / folder).mkdir(parents=True)
+        (session / folder / name).write_text(content if isinstance(content, str) else json.dumps(content))
+    bad = FakeAcquisition("01 - t1", ["bad.nii.gz"], missing={"bad.nii.gz"})
+    good = FakeAcquisition("02 - t2", ["good.nii.gz"])
+    inject_sidecar_metadata(FakeClient(acquisitions=[bad, good]), "d3b", f"{tmp_path}/NIfTIs/")
+    assert good.info == {"SeriesNumber": 2, "SeriesDescription": "t2"}
+    assert bad.info == {}

@@ -163,3 +163,10 @@ def test_get_uuids_by_accession_handles_every_row_not_just_the_last(fake_orthanc
 def test_get_uuids_rejects_unknown_lookup_type():
     with pytest.raises(ValueError, match="in_type"):
         client.get_uuids("http://x", pd.DataFrame(), "bogus")
+
+
+def test_is_json_tells_json_from_dicom_bytes():
+    # Regression: IsJson used `sys` without importing it; the bare except hid the NameError, so JSON was never recognised
+    # and UploadBuffer posted JSON files to Orthanc as if they were DICOM.
+    assert client.IsJson(b'{"a": 1}') is True
+    assert client.IsJson(b"DICM\x00\x01\xff") is False
